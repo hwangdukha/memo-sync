@@ -90,13 +90,13 @@ class _EditorPageState extends State<EditorPage> {
       final isEmpty = title.trim().isEmpty && body.trim().isEmpty && _note.attachments.isEmpty;
       if (stored == null && isEmpty) return; // 빈 새 메모는 저장하지 않음
 
-      // 편집하는 동안 동기화가 기록한 값(Drive id 등)을 살려서 합칩니다.
+      // 편집하는 동안 동기화가 기록한 값(첨부를 올렸는지 등)을 살려서 합칩니다.
       final storedAtts = {for (final a in stored?.attachments ?? const <Attachment>[]) a.id: a};
       final note = (stored ?? _note.copy())
         ..title = title
         ..body = body
         ..attachments = _note.attachments
-            .map((a) => a.copy()..driveId = a.driveId ?? storedAtts[a.id]?.driveId)
+            .map((a) => a.copy()..uploaded = a.uploaded || (storedAtts[a.id]?.uploaded ?? false))
             .toList()
         ..removedMedia = {...?stored?.removedMedia, ..._note.removedMedia}.toList()
         ..deleted = false
@@ -131,10 +131,10 @@ class _EditorPageState extends State<EditorPage> {
 
     setState(() {
       if (_changed) {
-        // 입력 중이면 글은 그대로 두고 첨부의 Drive id만 받아 둡니다.
+        // 입력 중이면 글은 그대로 두고 첨부를 올렸는지만 받아 둡니다.
         final byId = {for (final a in stored.attachments) a.id: a};
         for (final a in _note.attachments) {
-          a.driveId ??= byId[a.id]?.driveId;
+          a.uploaded = a.uploaded || (byId[a.id]?.uploaded ?? false);
         }
       } else {
         if (stored.updatedAt > _note.updatedAt) {
@@ -207,10 +207,10 @@ class _EditorPageState extends State<EditorPage> {
 
   Future<void> _removeAttachment(Attachment att) async {
     final stored = s.store.get(_note.id);
-    final driveId = att.driveId ?? stored?.attachments.where((a) => a.id == att.id).firstOrNull?.driveId;
+    final uploaded = att.uploaded || (stored?.attachments.where((a) => a.id == att.id).firstOrNull?.uploaded ?? false);
     setState(() {
       _note.attachments.removeWhere((a) => a.id == att.id);
-      if (driveId != null) _note.removedMedia.add(driveId);
+      if (uploaded) _note.removedMedia.add(att.id);
     });
     if (!s.store.isAttachmentUsedElsewhere(att.id, _note.id)) await s.store.deleteBlob(att.id);
     _changed = true;
@@ -232,14 +232,14 @@ class _EditorPageState extends State<EditorPage> {
       if (!s.store.isAttachmentUsedElsewhere(a.id, _note.id)) await s.store.deleteBlob(a.id);
     }
     if (stored != null) {
-      final driveIds = stored.attachments.map((a) => a.driveId).whereType<String>().toList();
-      final neverUploaded = stored.driveId == null && driveIds.isEmpty;
+      final uploadedIds = stored.attachments.where((a) => a.uploaded).map((a) => a.id).toList();
+      final neverUploaded = stored.remoteVersion == null && uploadedIds.isEmpty;
       await s.store.put(stored
         ..deleted = true
         ..title = ''
         ..body = ''
         ..attachments = []
-        ..removedMedia = {...stored.removedMedia, ...driveIds}.toList()
+        ..removedMedia = {...stored.removedMedia, ...uploadedIds}.toList()
         ..updatedAt = DateTime.now().millisecondsSinceEpoch
         ..dirty = !neverUploaded);
       s.sync.requestSyncSoon(const Duration(milliseconds: 300));
@@ -279,7 +279,7 @@ class _EditorPageState extends State<EditorPage> {
                     AttachmentThumb(
                       attachment: a,
                       size: 96,
-                      showPending: a.driveId == null,
+                      showPending: !a.uploaded,
                       onTap: () => _openAttachment(a),
                     ),
                   if (_adding)

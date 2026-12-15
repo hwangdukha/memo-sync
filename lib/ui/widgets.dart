@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../src/auth.dart';
+import 'connect_page.dart';
 import '../src/model.dart';
 import '../src/services.dart';
 import '../src/sync.dart';
@@ -84,7 +84,7 @@ class AttachmentThumb extends StatelessWidget {
             right: 5,
             top: 5,
             child: Tooltip(
-              message: '아직 Drive에 올리지 않음',
+              message: '아직 서버에 올리지 않음',
               child: Container(
                 width: 11,
                 height: 11,
@@ -113,29 +113,7 @@ class AttachmentThumb extends StatelessWidget {
 
 // ---------------- 연결·동기화 ----------------
 
-Future<void> signInFlow(BuildContext context, Services s) async {
-  if (!s.auth.configured) return showConfigHelp(context);
-  try {
-    await s.auth.signIn();
-    if (context.mounted) showSnack(context, 'Google Drive에 연결되었습니다.');
-    s.sync.requestSync();
-  } catch (e) {
-    if (context.mounted) showSnack(context, describeSignInError(e));
-  }
-}
-
-Future<void> showConfigHelp(BuildContext context) => showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('설정 필요'),
-        content: const Text('이 빌드에는 Google 클라이언트 ID가 들어 있지 않습니다.\n'
-            'config.json을 만든 뒤 --dart-define-from-file=config.json 으로 다시 빌드해야 동기화할 수 있습니다. '
-            '자세한 방법은 README를 참고하세요.\n\n메모는 이 기기에 그대로 저장됩니다.'),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('닫기'))],
-      ),
-    );
-
-/// 앱 바의 동기화 상태 표시. 누르면 지금 동기화하거나 다시 연결합니다.
+/// 앱 바의 동기화 상태 표시. 누르면 지금 동기화하거나 연결 화면을 엽니다.
 class SyncStatusButton extends StatelessWidget {
   const SyncStatusButton({super.key, required this.services});
 
@@ -146,7 +124,7 @@ class SyncStatusButton extends StatelessWidget {
     return ValueListenableBuilder<SyncState>(
       valueListenable: services.sync.state,
       builder: (context, st, _) => ListenableBuilder(
-        listenable: Listenable.merge([services.store, services.auth]),
+        listenable: Listenable.merge([services.store, services.account]),
         builder: (context, _) {
           final scheme = Theme.of(context).colorScheme;
           final pending = services.store.pendingCount;
@@ -162,9 +140,8 @@ class SyncStatusButton extends StatelessWidget {
                 const Icon(Icons.cloud_off, size: 18),
                 Colors.orange,
               ),
-            SyncStatus.unconfigured => ('설정 필요', const Icon(Icons.error_outline, size: 18), scheme.error),
             SyncStatus.signedOut => (
-                services.auth.connected ? '다시 연결' : '연결 안 됨',
+                services.account.connected ? '다시 연결' : '연결 안 됨',
                 const Icon(Icons.link_off, size: 18),
                 Colors.orange,
               ),
@@ -194,9 +171,8 @@ class SyncStatusButton extends StatelessWidget {
   void _onTap(BuildContext context, SyncState st) {
     switch (st.status) {
       case SyncStatus.signedOut:
-        signInFlow(context, services);
-      case SyncStatus.unconfigured:
-        showConfigHelp(context);
+        if (st.message.isNotEmpty) showSnack(context, st.message);
+        openConnectPage(context, services);
       case SyncStatus.error:
         showSnack(context, st.message);
         services.sync.requestSync();
@@ -206,14 +182,14 @@ class SyncStatusButton extends StatelessWidget {
   }
 }
 
-/// Google 계정 연결 상태와 연결·끊기
+/// 서버 연결 상태와 연결·바꾸기·끊기
 Future<void> showAccountSheet(BuildContext context, Services s) => showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       builder: (ctx) => ListenableBuilder(
-        listenable: s.auth,
+        listenable: s.account,
         builder: (ctx, _) {
-          final auth = s.auth;
+          final account = s.account;
           return SafeArea(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
@@ -221,39 +197,41 @@ Future<void> showAccountSheet(BuildContext context, Services s) => showModalBott
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text('Google Drive 연결', style: Theme.of(ctx).textTheme.titleLarge),
+                  Text('서버 연결', style: Theme.of(ctx).textTheme.titleLarge),
                   const SizedBox(height: 12),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: Icon(auth.connected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined),
-                    title: Text(!auth.configured
-                        ? '설정 필요'
-                        : auth.connected
-                            ? (auth.email ?? '연결됨')
-                            : '연결 안 됨'),
-                    subtitle: const Text('메모는 내 Drive의 앱 전용 숨김 폴더에 저장됩니다. 이 앱은 다른 Drive 파일을 볼 수 없습니다.'),
+                    leading: Icon(account.connected ? Icons.cloud_done_outlined : Icons.cloud_off_outlined),
+                    title: Text(account.label ?? '연결 안 됨'),
+                    subtitle: Text(account.connected
+                        ? '메모와 첨부는 서버의 memo-sync 폴더에 저장됩니다.'
+                        : 'WebDAV 저장소(Koofr 등)에 연결하면 다른 기기와 동기화됩니다. 연결 전에도 메모는 이 기기에 저장됩니다.'),
                   ),
                   const SizedBox(height: 12),
-                  if (!auth.configured)
-                    OutlinedButton(onPressed: () => showConfigHelp(ctx), child: const Text('설정 방법 보기'))
-                  else if (auth.connected)
+                  if (account.connected) ...[
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.edit_outlined),
+                      label: const Text('연결 정보 바꾸기'),
+                      onPressed: () => openConnectPage(ctx, s),
+                    ),
+                    const SizedBox(height: 8),
                     OutlinedButton.icon(
                       icon: const Icon(Icons.link_off),
                       label: const Text('연결 끊기'),
                       onPressed: () async {
-                        final ok = await confirm(ctx, 'Google 연결 끊기',
+                        final ok = await confirm(ctx, '연결 끊기',
                             '이 기기의 메모는 그대로 남고, 다시 연결하면 이어서 동기화됩니다.', ok: '연결 끊기');
                         if (!ok) return;
-                        await s.auth.signOut();
+                        await s.account.disconnect();
                         await s.sync.resetSyncState();
                         s.sync.requestSync();
                       },
-                    )
-                  else
+                    ),
+                  ] else
                     FilledButton.icon(
-                      icon: const Icon(Icons.login),
-                      label: const Text('Google 연결'),
-                      onPressed: () => signInFlow(ctx, s),
+                      icon: const Icon(Icons.link),
+                      label: const Text('연결하기'),
+                      onPressed: () => openConnectPage(ctx, s),
                     ),
                 ],
               ),

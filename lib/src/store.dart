@@ -89,9 +89,6 @@ class Store extends ChangeNotifier {
   bool isAttachmentUsedElsewhere(String attId, String exceptNoteId) => _notes.values
       .any((n) => n.id != exceptNoteId && !n.deleted && n.attachments.any((a) => a.id == attId));
 
-  bool isDriveMediaUsedElsewhere(String driveId, String exceptNoteId) => _notes.values
-      .any((n) => n.id != exceptNoteId && !n.deleted && n.attachments.any((a) => a.driveId == driveId));
-
   // ---------------- 동기화 상태 값 ----------------
 
   Object? meta(String key) => _meta[key];

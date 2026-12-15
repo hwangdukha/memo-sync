@@ -1,5 +1,5 @@
 name: memo_sync
-description: "PC와 안드로이드 사이에 메모·사진·영상을 Google Drive로 동기화"
+description: "PC와 안드로이드 사이에 메모·사진·영상을 WebDAV 저장소로 동기화"
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -37,9 +37,6 @@ dependencies:
   cupertino_icons: ^1.0.8
   path_provider: ^2.1.6
   http: 1.7.0
-  crypto: ^3.0.8
-  url_launcher: ^6.3.3
-  google_sign_in: ^7.2.0
   file_picker: 13.6.3
   image_picker: 1.2.4
   open_filex: ^5.0.0
@@ -48,6 +45,7 @@ dependencies:
   workmanager: ^0.10.10
   desktop_drop: ">=0.5.0 <0.9.0"
   path: ^1.9.1
+  xml: ^7.2.0
 
 dev_dependencies:
   flutter_test:

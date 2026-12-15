@@ -62,7 +62,7 @@ class _HomePageState extends State<HomePage> {
         actions: [
           SyncStatusButton(services: s),
           IconButton(
-            tooltip: 'Google 연결',
+            tooltip: '서버 연결',
             icon: const Icon(Icons.account_circle_outlined),
             onPressed: () => showAccountSheet(context, s),
           ),

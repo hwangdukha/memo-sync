@@ -31,7 +31,7 @@ void main() {
     await tester.pump();
 
     expect(find.textContaining('메모가 없습니다'), findsOneWidget);
-    expect(find.text('설정 필요'), findsOneWidget, reason: '클라이언트 ID 없이 빌드하면 설정 필요로 표시');
+    expect(find.text('연결 안 됨'), findsOneWidget, reason: '서버에 연결하기 전');
 
     // 새 메모
     await tester.tap(find.byTooltip('새 메모'));
@@ -79,6 +79,30 @@ void main() {
     await tester.pumpWidget(const SizedBox()); // 타이머 정리
   });
 
+  testWidgets('연결 화면: Koofr 주소가 기본으로 들어가고, https가 아닌 주소는 막는다', (tester) async {
+    final s = (await tester.runAsync(() => Services.create(root: dir)))!;
+    await tester.pumpWidget(MemoApp(services: s));
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('서버 연결'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('연결하기'));
+    await tester.pumpAndSettle();
+    expect(find.text('https://app.koofr.net/dav/Koofr'), findsOneWidget);
+
+    await tester.tap(find.text('직접 입력'));
+    await tester.pump();
+    await tester.enterText(find.widgetWithText(TextField, 'WebDAV 주소'), 'http://nas.local/dav');
+    await tester.enterText(find.widgetWithText(TextField, '아이디'), 'me');
+    await tester.enterText(find.widgetWithText(TextField, '앱 비밀번호'), 'pw');
+    await tester.tap(find.widgetWithText(FilledButton, '연결'));
+    await settleIO(tester);
+    expect(find.textContaining('https:// 주소만'), findsOneWidget);
+    expect(s.account.connected, isFalse);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('다른 기기에서 받은 메모(첨부 썸네일 포함)를 목록에 그린다', (tester) async {
     final s = (await tester.runAsync(() => Services.create(root: dir)))!;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -91,10 +115,10 @@ void main() {
           createdAt: now,
           updatedAt: now,
           syncedAt: now,
-          driveId: 'f1',
+          remoteVersion: 'v1',
           attachments: [
-            Attachment(id: 'a1', name: 'p.jpg', type: 'image/jpeg', size: 10, thumb: thumb, driveId: 'm1'),
-            Attachment(id: 'a2', name: 'v.mp4', type: 'video/mp4', size: 10, driveId: 'm2'),
+            Attachment(id: 'a1', name: 'p.jpg', type: 'image/jpeg', size: 10, thumb: thumb, uploaded: true),
+            Attachment(id: 'a2', name: 'v.mp4', type: 'video/mp4', size: 10, uploaded: true),
           ],
         )));
     await tester.pumpWidget(MemoApp(services: s));

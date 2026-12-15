@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Drive 동기화 (릴리스 빌드에는 직접 적어야 함) -->
+    <!-- 서버 동기화 (릴리스 빌드에는 직접 적어야 함) -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="메모 동기화"

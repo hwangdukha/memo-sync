@@ -5,23 +5,24 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
-import 'auth.dart';
-import 'drive_api.dart';
+import 'account.dart';
 import 'model.dart';
+import 'remote.dart';
 import 'store.dart';
 import 'util.dart';
 
-// Drive와 이 기기의 메모를 맞추는 로직.
+// 서버와 이 기기의 메모를 맞추는 로직.
 //
-// Drive(appDataFolder) 구성:
-//   note-<메모id>.json   메모 하나당 파일 하나. appProperties: { kind: 'note', noteId, updatedAt }
-//   media-<첨부id>       첨부 원본.          appProperties: { kind: 'media', attId, noteId }
+// 서버(`<WebDAV 주소>/memo-sync/`) 구성:
+//   notes/<메모id>.json   메모 하나당 파일 하나 (지운 메모도 deleted:true로 남겨 다른 기기에 알림)
+//   media/<첨부id>        첨부 원본
 //
 // 한 번의 동기화 = 받기(pull) → 올리기(push)
+// 받기: 서버의 메모 목록(파일마다 버전 값)을 받아, 마지막으로 맞춘 버전과 다른 것만 내려받습니다.
 // 충돌(두 기기가 같은 메모를 각각 고침): 나중에 고친 쪽이 원래 메모가 되고,
 // 다른 쪽은 "(충돌 사본)" 메모로 남겨 내용이 사라지지 않게 합니다.
 
-enum SyncStatus { idle, syncing, offline, unconfigured, signedOut, error }
+enum SyncStatus { idle, syncing, offline, signedOut, error }
 
 @immutable
 class SyncState {
@@ -32,11 +33,11 @@ class SyncState {
 }
 
 class SyncEngine {
-  SyncEngine(this.store, this.drive, this.auth);
+  SyncEngine(this.store, this.remote, this.account);
 
   final Store store;
-  final DriveApi drive;
-  final Auth auth;
+  final RemoteStore remote;
+  final Account account;
 
   final ValueNotifier<SyncState> state = ValueNotifier(const SyncState(SyncStatus.idle));
 
@@ -73,8 +74,7 @@ class SyncEngine {
   }
 
   Future<void> _syncOnce() async {
-    if (!auth.configured) return _set(SyncStatus.unconfigured);
-    if (!auth.connected) return _set(SyncStatus.signedOut);
+    if (!account.connected) return _set(SyncStatus.signedOut);
     final lock = await _acquireLock();
     if (lock == null) return; // 다른 곳(백그라운드 작업)에서 동기화 중
     _set(SyncStatus.syncing);
@@ -134,40 +134,23 @@ class SyncEngine {
 
   Future<bool> _pull() async {
     var changed = false;
-    final pageToken = store.meta('pageToken') as String?;
+    final listed = await remote.listNotes();
 
-    if (pageToken == null) {
-      // 처음 동기화: Drive에 있는 메모를 모두 받습니다.
-      // 목록을 받는 동안 생긴 변경을 놓치지 않도록 시작 지점을 먼저 받아 둡니다.
-      final start = await drive.getStartPageToken();
-      final files = await drive.listFiles("name contains 'note-'");
-      for (final f in files) {
-        if (f.appProperties['kind'] == 'note' && await _applyRemote(f)) changed = true;
-      }
-      await store.setMeta('pageToken', start);
-      return changed;
+    for (final MapEntry(key: noteId, value: version) in listed.entries) {
+      final local = store.get(noteId);
+      // 마지막으로 맞춘 버전 그대로면 받을 필요 없음 (내가 올린 변경도 여기서 걸러짐)
+      if (local != null && local.remoteVersion == version) continue;
+      final json = await remote.readNote(noteId);
+      if (json == null) continue; // 목록을 받은 사이 지워짐
+      if (await _applyRemote(local, Note.fromRemote(json, version))) changed = true;
     }
 
-    ChangesPage page;
-    try {
-      page = await drive.listChanges(pageToken);
-    } on DriveException catch (e) {
-      // 시작 지점이 너무 오래되었거나 잘못되면 처음부터 다시 받습니다.
-      if (e.status == 400 || e.status == 404) {
-        await store.setMeta('pageToken', null);
-        return _pull();
-      }
-      rethrow;
-    }
-
-    for (final c in page.changes) {
-      if (c.removed || (c.file?.trashed ?? false)) {
-        if (await _applyRemoteRemoval(c.fileId)) changed = true;
-      } else if (c.file?.appProperties['kind'] == 'note') {
-        if (await _applyRemote(c.file!)) changed = true;
+    // 서버에 있던 메모 파일이 사라진 경우
+    for (final local in store.allNotes) {
+      if (local.remoteVersion != null && !listed.containsKey(local.id)) {
+        if (await _applyRemoteRemoval(local)) changed = true;
       }
     }
-    if (page.newStartPageToken != null) await store.setMeta('pageToken', page.newStartPageToken);
     return changed;
   }
 
@@ -187,38 +170,34 @@ class SyncEngine {
       ..updatedAt = now
       ..deleted = false
       ..dirty = true
-      ..driveId = null
+      ..remoteVersion = null
       ..syncedAt = 0
       ..removedMedia = [];
     return copy;
   }
 
-  /// Drive의 메모 하나를 이 기기에 반영합니다. 바뀐 것이 있으면 true.
-  Future<bool> _applyRemote(DriveFile file) async {
-    final noteId = file.appProperties['noteId'];
-    final remoteUpdated = int.tryParse(file.appProperties['updatedAt'] ?? '') ?? 0;
-    if (noteId == null) return false;
-
-    final local = store.get(noteId);
-    // 이미 이 버전(또는 더 새 버전)을 맞춰 둔 상태면 받을 필요 없음 (내가 올린 변경도 여기서 걸러짐)
-    if (local != null && local.driveId == file.id && local.syncedAt >= remoteUpdated) return false;
-
-    final incoming = Note.fromRemote(await drive.downloadJson(file.id), file.id);
-
+  /// 서버의 메모 하나를 이 기기에 반영합니다. 바뀐 것이 있으면 true.
+  Future<bool> _applyRemote(Note? local, Note incoming) async {
     if (local == null || !local.dirty) {
+      if (local != null && local.syncedAt == incoming.updatedAt && _sameContent(local, incoming)) {
+        // 내용은 그대로이고 서버 파일 버전만 달라짐 (예: 서버가 버전 값을 새로 매김)
+        local.remoteVersion = incoming.remoteVersion;
+        await store.put(local, notify: false);
+        return false;
+      }
       await _replaceLocal(local, incoming);
       return true;
     }
 
     // 이 기기에도 아직 올리지 않은 변경이 있음
     if (_sameContent(local, incoming)) {
-      // 내용이 같으면 Drive 쪽 정보만 받아 둠 (예: 다시 연결한 뒤 처음 동기화)
+      // 내용이 같으면 서버 쪽 정보만 받아 둠 (예: 다시 연결한 뒤 처음 동기화)
       final byId = {for (final a in incoming.attachments) a.id: a};
       for (final a in local.attachments) {
-        a.driveId ??= byId[a.id]?.driveId;
+        a.uploaded = a.uploaded || (byId[a.id]?.uploaded ?? false);
       }
       local
-        ..driveId = file.id
+        ..remoteVersion = incoming.remoteVersion
         ..syncedAt = incoming.updatedAt
         ..dirty = local.updatedAt != incoming.updatedAt || local.removedMedia.isNotEmpty;
       await store.put(local, notify: false);
@@ -226,21 +205,21 @@ class SyncEngine {
     }
 
     if (incoming.updatedAt >= local.updatedAt) {
-      // Drive 쪽이 더 최근 → Drive 내용을 원래 메모로, 이 기기 내용은 충돌 사본으로
+      // 서버 쪽이 더 최근 → 서버 내용을 원래 메모로, 이 기기 내용은 충돌 사본으로
       if (!local.deleted) await store.put(_conflictCopy(local), notify: false);
       await _replaceLocal(local, incoming);
     } else {
-      // 이 기기 쪽이 더 최근 → 이 기기 내용을 그대로 올리고, Drive 내용은 충돌 사본으로
+      // 이 기기 쪽이 더 최근 → 이 기기 내용을 그대로 올리고, 서버 내용은 충돌 사본으로
       if (!incoming.deleted) await store.put(_conflictCopy(incoming), notify: false);
       local
-        ..driveId = file.id
+        ..remoteVersion = incoming.remoteVersion
         ..syncedAt = incoming.updatedAt;
       await store.put(local, notify: false);
     }
     return true;
   }
 
-  /// 이 기기의 메모를 Drive 버전으로 바꾸고, 더는 쓰지 않는 첨부 원본은 기기에서 지웁니다.
+  /// 이 기기의 메모를 서버 버전으로 바꾸고, 더는 쓰지 않는 첨부 원본은 기기에서 지웁니다.
   Future<void> _replaceLocal(Note? local, Note incoming) async {
     if (incoming.deleted) {
       incoming
@@ -259,17 +238,12 @@ class SyncEngine {
     }
   }
 
-  /// Drive에서 파일이 아예 사라진 경우
-  Future<bool> _applyRemoteRemoval(String fileId) async {
-    Note? local;
-    for (final n in store.allNotes) {
-      if (n.driveId == fileId) local = n;
-    }
-    if (local == null) return false; // 첨부 파일이 지워진 것 등
+  /// 서버에서 메모 파일이 아예 사라진 경우 (서버에서 직접 지움 등)
+  Future<bool> _applyRemoteRemoval(Note local) async {
     if (local.dirty) {
-      // 이 기기에서 고친 내용이 있으면 새 파일로 다시 올림
+      // 이 기기에서 고친 내용이 있으면 다시 올림
       local
-        ..driveId = null
+        ..remoteVersion = null
         ..syncedAt = 0;
       await store.put(local, notify: false);
       return false;
@@ -280,7 +254,7 @@ class SyncEngine {
       ..attachments = []
       ..title = ''
       ..body = ''
-      ..driveId = null;
+      ..remoteVersion = null;
     await store.put(local, notify: false);
     for (final a in atts) {
       if (!store.isAttachmentUsedElsewhere(a.id, local.id)) await store.deleteBlob(a.id);
@@ -304,56 +278,45 @@ class SyncEngine {
     // 1) 아직 올리지 않은 첨부 올리기
     if (!note.deleted) {
       for (final att in note.attachments.toList()) {
-        if (att.driveId != null) continue;
+        if (att.uploaded) continue;
         final file = await store.blobFile(att.id);
         if (file == null) continue; // 원본이 이 기기에 없음 (다른 기기에서 올려야 함)
-        final driveId = await drive.uploadFile(
-          'media-${att.id}',
+        await remote.uploadMedia(
+          att.id,
           file,
-          att.type,
-          {'kind': 'media', 'attId': att.id, 'noteId': noteId},
           onProgress: (v) => _set(SyncStatus.syncing, progress: '${att.name} ${(v * 100).round()}%'),
         );
         // 올리는 동안 메모가 바뀌었을 수 있으므로 최신 상태에 기록
         final fresh = store.get(noteId);
         final target = fresh?.attachments.where((a) => a.id == att.id).firstOrNull;
         if (fresh != null && target != null) {
-          target.driveId = driveId;
+          target.uploaded = true;
           await store.put(fresh, notify: false);
-        } else {
-          await drive.deleteFile(driveId); // 올리는 사이 첨부가 삭제됨
+        } else if (!store.isAttachmentUsedElsewhere(att.id, noteId)) {
+          await remote.deleteMedia(att.id); // 올리는 사이 첨부가 삭제됨
         }
         if (fresh == null) return;
       }
       _set(SyncStatus.syncing);
     }
 
-    // 2) 지운 첨부를 Drive에서도 지우기
+    // 2) 지운 첨부를 서버에서도 지우기 (다른 메모가 같은 첨부를 쓰면 남김)
     note = store.get(noteId)!;
     final removed = [...note.removedMedia];
-    for (final driveId in removed) {
-      if (!store.isDriveMediaUsedElsewhere(driveId, noteId)) await drive.deleteFile(driveId);
+    for (final attId in removed) {
+      if (!note.attachments.any((a) => a.id == attId) && !store.isAttachmentUsedElsewhere(attId, noteId)) {
+        await remote.deleteMedia(attId);
+      }
     }
 
     // 3) 메모 JSON 올리기
     note = store.get(noteId)!;
-    final payload = note.toRemoteJson();
-    final props = {'kind': 'note', 'noteId': note.id, 'updatedAt': '${note.updatedAt}'};
-    var driveId = note.driveId;
-    if (driveId != null) {
-      try {
-        await drive.updateJson(driveId, payload, props);
-      } on DriveException catch (e) {
-        if (e.status != 404) rethrow;
-        driveId = null;
-      }
-    }
-    driveId ??= await drive.createJson('note-${note.id}.json', payload, props);
+    final version = await remote.writeNote(note.id, note.toRemoteJson());
 
     // 4) 올린 뒤 바뀌지 않았으면 깨끗한 상태로 표시
     final after = store.get(noteId)!;
     after
-      ..driveId = driveId
+      ..remoteVersion = version ?? '?' // 버전을 모르면 다음 받기에서 한 번 더 확인됨
       ..syncedAt = note.updatedAt
       ..removedMedia = after.removedMedia.where((id) => !removed.contains(id)).toList();
     if (after.updatedAt == note.updatedAt && after.removedMedia.isEmpty) after.dirty = false;
@@ -362,7 +325,7 @@ class SyncEngine {
 
   // ---------------- 첨부 원본 ----------------
 
-  /// 첨부 원본 파일. 이 기기에 없으면 Drive에서 받아 저장해 둡니다.
+  /// 첨부 원본 파일. 이 기기에 없으면 서버에서 받아 저장해 둡니다.
   Future<File> attachmentFile(Attachment att) async {
     final cached = await store.blobFile(att.id);
     if (cached != null) return cached;
@@ -373,24 +336,25 @@ class SyncEngine {
   }
 
   Future<File> _download(Attachment att) async {
-    final driveId = att.driveId;
-    if (driveId == null) throw Exception('원본이 아직 다른 기기에서 올라오지 않았습니다.');
-    if (!auth.connected) throw Exception('원본을 받으려면 Google 연결이 필요합니다.');
+    if (!att.uploaded) throw Exception('원본이 아직 다른 기기에서 올라오지 않았습니다.');
+    if (!account.connected) throw Exception('원본을 받으려면 서버 연결이 필요합니다.');
     try {
-      return await store.writeBlob(att.id, att.name, await drive.downloadStream(driveId));
+      return await store.writeBlob(att.id, att.name, await remote.downloadMedia(att.id));
     } on SocketException {
       throw Exception('인터넷에 연결되어 있지 않아 원본을 받을 수 없습니다.');
     }
   }
 
-  /// 연결을 끊을 때: 다음에 연결하면 처음부터 다시 맞추도록 표시합니다.
-  /// (같은 계정이면 내용이 같은 메모는 다시 올리지 않고 그대로 이어집니다.)
+  /// 연결을 끊거나 다른 서버로 바꿀 때: 다음에 연결하면 처음부터 다시 맞추도록 표시합니다.
+  /// (같은 서버면 내용이 같은 메모는 다시 올리지 않고 그대로 이어집니다.)
   Future<void> resetSyncState() async {
-    await store.setMeta('pageToken', null);
     for (final n in store.allNotes) {
       if (n.deleted && !n.dirty) continue;
+      for (final a in n.attachments) {
+        a.uploaded = false;
+      }
       n
-        ..driveId = null
+        ..remoteVersion = null
         ..syncedAt = 0
         ..dirty = true;
       await store.put(n, notify: false);
